@@ -1,14 +1,15 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Windows.Forms;
-using System.Collections.Generic;
-using ex = Microsoft.Office.Interop.Excel;
+using ClosedXML.Excel;
 using OpenQA.Selenium;
 using OpenQA.Selenium.Chrome;
 using OpenQA.Selenium.Support.UI;
+using System.Threading;
 
 namespace NMLS_Report
 {
@@ -23,8 +24,9 @@ namespace NMLS_Report
         {
             if (AuthorizeClick() == true)
             {
-                DataSet dataTables = UploadData();
-                dataTables = DataManagement(dataTables);
+                DataSet dataTables = DataManagement();
+                if (dataTables == null)
+                    return;
                 UploadData(dataTables);
                 pBarText.Text = "Done";
                 progressBar1.Value = 1;
@@ -33,8 +35,9 @@ namespace NMLS_Report
 
         private void VilBtn_Click(object sender, EventArgs e)
         {
+            openFileDialog1.FileName = string.Empty;
             openFileDialog1.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
-            openFileDialog1.Filter = "Excel file | *.xls; *.xlsx";
+            openFileDialog1.Filter = "Village data (Excel or tab)|*.xlsx;*.tsv|Excel workbook|*.xlsx|Tab delimited|*.tsv|All files (*.*)|*.*";
             openFileDialog1.RestoreDirectory = true;
             openFileDialog1.Title = "Select Village Data File";
 
@@ -44,24 +47,148 @@ namespace NMLS_Report
             }
         }
 
-        private void DovBtn_Click(object sender, EventArgs e)
+        private void McrBrowseBtn_Click(object sender, EventArgs e)
         {
-            openFileDialog1.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
-            openFileDialog1.Filter = "Excel file | *.xls; *.xlsx";
+            openFileDialog1.FileName = string.Empty;
+            openFileDialog1.InitialDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            openFileDialog1.Filter = "Excel files (*.xlsx;*.xls)|*.xlsx;*.xls|All files (*.*)|*.*";
             openFileDialog1.RestoreDirectory = true;
-            openFileDialog1.Title = "Select Dovenmule Data File";
+            openFileDialog1.Title = "Select MCR Report Excel file";
 
             if (openFileDialog1.ShowDialog() == DialogResult.OK)
             {
-                dovTB.Text = openFileDialog1.FileName;
+                McrExcelTB.Text = openFileDialog1.FileName;
             }
         }
-        
+
+        private static readonly HashSet<string> WhollyOwnedIndicatorIds = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "001", "002", "004", "010", "C01"
+        };
+
+        private static string NormalizeIndicatorIdForLookup(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return string.Empty;
+            string s = raw.Trim();
+            if (s.Length > 0 && (s[0] == 'C' || s[0] == 'c'))
+                return "C" + s.Substring(1).Trim().ToUpperInvariant();
+            if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n))
+                return n.ToString("D3", CultureInfo.InvariantCulture);
+            return s;
+        }
+
+        private static bool IsWhollyOwnedIndicator(string raw)
+        {
+            return WhollyOwnedIndicatorIds.Contains(NormalizeIndicatorIdForLookup(raw));
+        }
+
+        private void McrClassifyBtn_Click(object sender, EventArgs e)
+        {
+            string path = McrExcelTB.Text.Trim();
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                MessageBox.Show("Select a valid MCR Excel file.");
+                return;
+            }
+
+            string ext = Path.GetExtension(path);
+            if (string.Equals(ext, ".xls", StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show(
+                    "This tool can only process Excel 2007+ workbooks (.xlsx). " +
+                    "Please open your .xls file in Excel and use Save As to create an .xlsx copy, then choose that file.");
+                return;
+            }
+
+            try
+            {
+                // ClosedXML reads/writes .xlsx directly (no Excel). Event-tracking ctor was removed in ClosedXML 0.100+.
+                using (var wb = new XLWorkbook(path))
+                {
+                    var ws = wb.Worksheet(1);
+                    var used = ws.RangeUsed();
+                    if (used == null)
+                    {
+                        MessageBox.Show("The worksheet appears to be empty.");
+                        return;
+                    }
+
+                    int headerRow = used.FirstRow().RowNumber();
+                    int colStart = used.FirstColumn().ColumnNumber();
+                    int baseLastCol = used.LastColumn().ColumnNumber();
+                    int lastRow = used.LastRow().RowNumber();
+
+                    int indicatorCol = FindMcrHeaderColumn(ws, headerRow, "Indicator ID");
+                    if (indicatorCol < 1)
+                    {
+                        MessageBox.Show("Could not find an \"Indicator ID\" column in the header row of the first worksheet.");
+                        return;
+                    }
+
+                    if (lastRow <= headerRow)
+                    {
+                        MessageBox.Show("No data rows found below the header.");
+                        return;
+                    }
+
+                    int categoryCol = FindMcrHeaderColumn(ws, headerRow, "Servicing (MCR)");
+                    int sortKeyCol = FindMcrHeaderColumn(ws, headerRow, "SortKey_MCR");
+                    if (categoryCol < 1 || sortKeyCol < 1 || sortKeyCol != categoryCol - 1)
+                    {
+                        sortKeyCol = baseLastCol + 1;
+                        categoryCol = baseLastCol + 2;
+                        ws.Cell(headerRow, sortKeyCol).Value = "SortKey_MCR";
+                        ws.Cell(headerRow, categoryCol).Value = "Servicing (MCR)";
+                    }
+
+                    for (int r = headerRow + 1; r <= lastRow; r++)
+                    {
+                        object v = ws.Cell(r, indicatorCol).Value;
+                        string raw = v == null ? string.Empty : Convert.ToString(v, CultureInfo.InvariantCulture);
+                        bool wholly = IsWhollyOwnedIndicator(raw);
+                        ws.Cell(r, sortKeyCol).Value = wholly ? 0 : 1;
+                        ws.Cell(r, categoryCol).Value = wholly ? "Wholly owned" : "Serviced under MSR";
+                    }
+
+                    int lastColForSort = ws.RangeUsed().LastColumn().ColumnNumber();
+                    var dataRange = ws.Range(headerRow + 1, colStart, lastRow, lastColForSort);
+                    int sortKeyRel = sortKeyCol - colStart + 1;
+                    int indicatorRel = indicatorCol - colStart + 1;
+                    dataRange.Sort(string.Format(CultureInfo.InvariantCulture, "{0} ASC, {1} ASC", sortKeyRel, indicatorRel));
+
+                    wb.Save();
+                }
+
+                MessageBox.Show("Updated \"" + Path.GetFileName(path) +
+                    "\": Servicing (MCR) column set, rows sorted with Wholly owned first, then by Indicator ID.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Could not process the workbook: " + ex.Message);
+            }
+        }
+
+        private static int FindMcrHeaderColumn(IXLWorksheet ws, int headerRow, string headerName)
+        {
+            var row = ws.Row(headerRow);
+            if (row.IsEmpty())
+                return -1;
+            foreach (var cell in row.CellsUsed())
+            {
+                string h = cell.GetString().Trim();
+                if (string.Equals(h, headerName, StringComparison.OrdinalIgnoreCase))
+                    return cell.Address.ColumnNumber;
+            }
+            return -1;
+        }
+
         private bool AuthorizeClick()
         {
-            if (!String.IsNullOrWhiteSpace(dovTB.Text) && !String.IsNullOrWhiteSpace(VillageTB.Text))
+            if (!String.IsNullOrWhiteSpace(VillageTB.Text))
             {
-                if (File.Exists(dovTB.Text) && File.Exists(VillageTB.Text))
+                if (File.Exists(VillageTB.Text))
                 {
                     return true;
                 }
@@ -78,27 +205,236 @@ namespace NMLS_Report
             }
         }
 
-        private DataSet UploadData()
+        private static void EnsureVillageDataColumns(DataTable table)
         {
-            DataSet dataTables = new DataSet();
-            ex.Application xApp = new ex.Application();
-            dataTables.Tables.Add(VillageData(xApp));
-            dataTables.Tables.Add(DovenmuhleData1(xApp));
-            dataTables.Tables.Add(DovenmuhleData2(xApp));
-            xApp.Quit();
-            
-            return dataTables;
+            if (table.Columns.Count > 0)
+                return;
+            table.Columns.Add("Investor ID", typeof(String));
+            table.Columns.Add("ARM", typeof(Char));
+            table.Columns.Add("Type", typeof(String));
+            table.Columns.Add("Unpaid Balance", typeof(Double));
+            table.Columns.Add("Original Balance", typeof(Double));
+            table.Columns.Add("Garbage1", typeof(String));
+            table.Columns.Add("Garbage2", typeof(String));
+            table.Columns.Add("Garbage3", typeof(String));
+            table.Columns.Add("Garbage4", typeof(String));
+            table.Columns.Add("Garbage5", typeof(String));
+            table.Columns.Add("Pool Number", typeof(String));
+            table.Columns.Add("State", typeof(String));
         }
 
-        private DataSet DataManagement(DataSet data)
+        /// <summary>Maps logical Village columns to alternate header spellings in an Excel export.</summary>
+        private static readonly (string ColumnName, string[] HeaderAliases)[] VillageExcelHeaderMap =
         {
-            ex.Application xApp = new ex.Application();
-            data.Tables.Add(CreateVillageP3Data(data.Tables["Village Data"], xApp));
+            ("Investor ID", new[] { "Investor ID", "Investor" }),
+            ("ARM", new[] { "ARM" }),
+            ("Type", new[] { "Type", "Loan Type", "Product Type" }),
+            ("Unpaid Balance", new[] { "Unpaid Balance", "Unpaid Principal Balance", "UPB", "Principal Balance" }),
+            ("Original Balance", new[] { "Original Balance", "Original Loan Amount", "Orig Bal", "Original Principal Balance" }),
+            ("Garbage1", new[] { "Garbage1", "G1" }),
+            ("Garbage2", new[] { "Garbage2", "G2" }),
+            ("Garbage3", new[] { "Garbage3", "G3" }),
+            ("Garbage4", new[] { "Garbage4", "G4" }),
+            ("Garbage5", new[] { "Garbage5", "G5" }),
+            ("Pool Number", new[] { "Pool Number", "POOL NUMBER", "Pool #", "Pool", "Pool Num" }),
+            ("State", new[] { "State", "ST", "Property State" }),
+        };
+
+        private static Dictionary<string, int> BuildVillageExcelColumnMap(IXLWorksheet ws, int headerRow, out string headerSummary)
+        {
+            var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var cell in ws.Row(headerRow).CellsUsed())
+            {
+                string raw = cell.GetString().Trim();
+                if (raw.Length == 0)
+                    continue;
+                if (!seen.ContainsKey(raw))
+                    seen[raw] = cell.Address.ColumnNumber;
+            }
+
+            headerSummary = string.Join(", ", seen.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase));
+
+            var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (columnName, aliases) in VillageExcelHeaderMap)
+            {
+                int col = -1;
+                foreach (string alias in aliases)
+                {
+                    if (seen.TryGetValue(alias.Trim(), out int c))
+                    {
+                        col = c;
+                        break;
+                    }
+                }
+                map[columnName] = col;
+            }
+            return map;
+        }
+
+        private static string VillageExcelCellString(IXLWorksheet ws, int row, IReadOnlyDictionary<string, int> map, string columnName)
+        {
+            if (!map.TryGetValue(columnName, out int col) || col < 1)
+                return string.Empty;
+            IXLCell c = ws.Cell(row, col);
+            if (c.IsEmpty())
+                return string.Empty;
+            return Convert.ToString(c.Value, CultureInfo.InvariantCulture).Trim();
+        }
+
+        private static double VillageExcelCellDouble(IXLWorksheet ws, int row, IReadOnlyDictionary<string, int> map, string columnName)
+        {
+            if (!map.TryGetValue(columnName, out int col) || col < 1)
+                return 0;
+            IXLCell c = ws.Cell(row, col);
+            try
+            {
+                if (c.DataType == XLDataType.Number)
+                    return c.GetDouble();
+            }
+            catch
+            {
+                // fall through to parse text
+            }
+            string s = c.GetString().Replace("\"", string.Empty).Replace(",", string.Empty).Trim();
+            return double.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out double d) ? d : 0;
+        }
+
+        private static char VillageExcelCellArmChar(IXLWorksheet ws, int row, IReadOnlyDictionary<string, int> map)
+        {
+            string s = VillageExcelCellString(ws, row, map, "ARM");
+            return s.Length == 0 ? 'N' : s[0];
+        }
+
+        private void PopulateVillageFromTsv(DataTable table, string path)
+        {
+            using (StreamReader sr = new StreamReader(path))
+            {
+                sr.ReadLine(); // skip header line (same as original TSV behavior)
+
+                while (!sr.EndOfStream)
+                {
+                    string[] rows = sr.ReadLine().Split('\t');
+                    if (rows.Length < 12)
+                        continue;
+
+                    DataRow dr = table.NewRow();
+
+                    for (int i = 0; i < 12; i++)
+                    {
+                        rows[i] = rows[i].Replace("\"", string.Empty);
+                        rows[i] = rows[i].Replace(",", string.Empty);
+
+                        if (rows[11] == "")
+                            rows[11] = "AK";
+                        dr[i] = rows[i];
+                    }
+
+                    table.Rows.Add(dr);
+                }
+            }
+        }
+
+        private void PopulateVillageFromXlsx(DataTable table, string path)
+        {
+            using (var wb = new XLWorkbook(path))
+            {
+                IXLWorksheet ws = wb.Worksheet(1);
+                IXLRange used = ws.RangeUsed();
+                if (used == null)
+                    throw new InvalidOperationException("The first worksheet is empty.");
+
+                int headerRow = used.FirstRow().RowNumber();
+                int lastRow = used.LastRow().RowNumber();
+                if (lastRow <= headerRow)
+                    throw new InvalidOperationException("No data rows below the header row.");
+
+                Dictionary<string, int> map = BuildVillageExcelColumnMap(ws, headerRow, out string headerSummary);
+
+                var required = new[] { "Investor ID", "ARM", "Type", "Unpaid Balance", "Original Balance", "Pool Number", "State" };
+                var missing = new List<string>();
+                foreach (string col in required)
+                {
+                    if (!map.TryGetValue(col, out int idx) || idx < 1)
+                        missing.Add(col);
+                }
+                if (missing.Count > 0)
+                {
+                    throw new InvalidOperationException(
+                        "Could not find required column(s): " + string.Join(", ", missing) +
+                        ". Headers on row " + headerRow + ": " + headerSummary +
+                        ". Rename columns to match (or use synonyms in code), or export as TSV.");
+                }
+
+                for (int r = headerRow + 1; r <= lastRow; r++)
+                {
+                    string investor = VillageExcelCellString(ws, r, map, "Investor ID");
+                    string state = VillageExcelCellString(ws, r, map, "State");
+                    if (investor.Length == 0 && state.Length == 0 &&
+                        VillageExcelCellDouble(ws, r, map, "Unpaid Balance") == 0)
+                    {
+                        continue;
+                    }
+
+                    DataRow dr = table.NewRow();
+                    dr["Investor ID"] = investor;
+                    dr["ARM"] = VillageExcelCellArmChar(ws, r, map);
+                    dr["Type"] = VillageExcelCellString(ws, r, map, "Type");
+                    dr["Unpaid Balance"] = VillageExcelCellDouble(ws, r, map, "Unpaid Balance");
+                    dr["Original Balance"] = VillageExcelCellDouble(ws, r, map, "Original Balance");
+                    dr["Garbage1"] = VillageExcelCellString(ws, r, map, "Garbage1");
+                    dr["Garbage2"] = VillageExcelCellString(ws, r, map, "Garbage2");
+                    dr["Garbage3"] = VillageExcelCellString(ws, r, map, "Garbage3");
+                    dr["Garbage4"] = VillageExcelCellString(ws, r, map, "Garbage4");
+                    dr["Garbage5"] = VillageExcelCellString(ws, r, map, "Garbage5");
+                    dr["Pool Number"] = VillageExcelCellString(ws, r, map, "Pool Number");
+                    dr["State"] = state.Length == 0 ? "AK" : state;
+
+                    table.Rows.Add(dr);
+                }
+            }
+        }
+
+        private DataSet DataManagement()
+        {
+            DataSet data = new DataSet();
+            data.Tables.Add("Village Data");
+            EnsureVillageDataColumns(data.Tables["Village Data"]);
+
+            string path = VillageTB.Text;
+            string ext = Path.GetExtension(path) ?? string.Empty;
+
+            try
+            {
+                if (string.Equals(ext, ".xlsx", StringComparison.OrdinalIgnoreCase))
+                    PopulateVillageFromXlsx(data.Tables["Village Data"], path);
+                else if (string.Equals(ext, ".xls", StringComparison.OrdinalIgnoreCase))
+                {
+                    MessageBox.Show("Village Excel must be .xlsx (Excel 2007+). Save As .xlsx and try again.");
+                    return null;
+                }
+                else
+                    PopulateVillageFromTsv(data.Tables["Village Data"], path);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Could not read the Village file: " + ex.Message);
+                return null;
+            }
+
+            if (data.Tables["Village Data"].Rows.Count == 0)
+            {
+                MessageBox.Show("No data rows were loaded from the Village file.");
+                return null;
+            }
+
+            dataGridView1.DataSource = data.Tables["Village Data"];
+            
+            data.Tables.Add(CreateVillageP3Data(data.Tables["Village Data"]));
             data.Tables.Add(CombineVillagePools(data.Tables["Village Data"]));
-            MakeCSV(data.Tables["Village Pools"], "Vil");
-            MakeCSV(data.Tables["Dov Pools"], "Dov");
-            data.Tables.Add(MergePage3Totals(data.Tables["Dov Data1"], data.Tables["Vil Page 3"]));
-            xApp.Quit();
+            if (!SkipCB.Checked)
+            {
+                MakeCSV(data.Tables["Village Pools"], "Vil");
+            }
 
             return data;
         }
@@ -108,350 +444,10 @@ namespace NMLS_Report
             ChromeOptions options = new ChromeOptions();
             options.BinaryLocation = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
             ChromeDriver chrome = new ChromeDriver(options);
-            ChromeBrowse(chrome, data.Tables["Combined Table"]);
+            ChromeBrowse(chrome, data.Tables["Vil Page 3"]);
         }
 
-        private DataTable VillageData(ex.Application xApp)
-        {
-            ex.Workbook xBook = xApp.Workbooks.Open(VillageTB.Text, 0, true, 5, "");
-            ex.Worksheet xSheet = xBook.Worksheets[1];
-            xSheet.Rows[1].Delete();
-            ex.Range xRange = xSheet.UsedRange;
-
-            pBarText.Text = "Uploading Village Data";
-            progressBar1.Minimum = 1;
-            progressBar1.Maximum = xRange.Rows.Count;
-            progressBar1.Value = 1;
-            progressBar1.Step = 1;
-
-            DataTable vilData = new DataTable("Village Data");
-            vilData.Columns.Add("Pool Number", typeof(string));
-            vilData.Columns.Add("Unpaid Balance",typeof(double));
-            vilData.Columns.Add("Original Balance", typeof(double));
-            vilData.Columns.Add("State", typeof(string));
-            vilData.Columns.Add("Type", typeof(string));
-            vilData.Columns.Add("ARM", typeof(char));
-            vilData.Columns.Add("Investor ID", typeof(string));
-
-            foreach(ex.Range row in xRange.Rows)
-            {
-                DataRow tRow = vilData.NewRow();
-
-                if (row.Columns[11].Value2() == null)
-                {
-                    tRow["Pool Number"] = "2";
-                }
-                else
-                {
-                    tRow["Pool Number"] = row.Columns[11].Value2();
-                }
-                if (row.Columns[4].Value2() == null)
-                {
-                    tRow["Unpaid Balance"] = 0.00;
-                }
-                else
-                {
-                    tRow["Unpaid Balance"] = row.Columns[4].Value2();
-                }
-                if (row.Columns[5].Value2() == null)
-                {
-                    tRow["Original Balance"] = 0.00;
-                }
-                else
-                {
-                    tRow["Original Balance"] = row.Columns[5].Value2();
-                }
-                tRow["State"] = row.Columns[12].Value2();
-                tRow["ARM"] = row.Columns[2].Value2();
-                tRow["Type"] = row.Columns[3].Value2();
-                tRow["Investor ID"] = row.Columns[1].Value2();
-                vilData.Rows.Add(tRow);
-                progressBar1.PerformStep();
-            }
-
-            xBook.Close(false, Missing.Value, Missing.Value);
-            return vilData;
-        }
-
-        private DataTable DovenmuhleData1(ex.Application xApp)
-        {
-            ex.Workbook xBook = xApp.Workbooks.Open(dovTB.Text, 0, true, 5, "");
-            ex.Worksheet xSheet = xBook.Worksheets[3];
-            ex.Range xRange = xSheet.UsedRange;
-
-            pBarText.Text = "Uploading Dovenmuhle Page 3";
-            progressBar1.Minimum = 1;
-            progressBar1.Maximum = xRange.Rows.Count;
-            progressBar1.Value = 1;
-            progressBar1.Step = 1;
-
-            DataTable dovTable = new DataTable("Dov Pools");
-            dovTable.Columns.Add("State", typeof(string));
-            dovTable.Columns.Add("Pool Number", typeof(string));
-            dovTable.Columns.Add("Unpaid Balance", typeof(double));
-            dovTable.Columns.Add("Loan Count", typeof(Int32));
-
-            for(int i = 5; i <= xRange.Rows.Count; i++)
-            {
-                DataRow tRow = dovTable.NewRow();
-                tRow["State"] = xRange.Cells[i,1].Value2;
-                tRow["Pool Number"] = xRange.Cells[i,5].Value2;
-                tRow["Unpaid Balance"] = xRange.Cells[i,6].Value2;
-                tRow["Loan Count"] = xRange.Cells[i,7].Value2;
-                dovTable.Rows.Add(tRow);
-                progressBar1.PerformStep();
-            }
-
-            xBook.Close(false, Missing.Value, Missing.Value);
-            return dovTable;
-        }
-
-        private DataTable DovenmuhleData2(ex.Application xApp)
-        {
-            ex.Workbook xBook = xApp.Workbooks.Open(dovTB.Text, 0, false, 5, "");
-            ex.Worksheet xSheet = xBook.Worksheets[1];
-            ex.Range xRange = xSheet.UsedRange;
-
-            pBarText.Text = "Uploading Dovenmuhle Page 1";
-            progressBar1.Minimum = 1;
-            progressBar1.Maximum = xRange.Columns.Count;
-            progressBar1.Step = 3;
-            progressBar1.Value = 1;
-
-            DataTable dovTable = new DataTable("Dov Data1");
-            dovTable.Columns.Add("State", typeof(string));
-            dovTable.Columns.Add("s100a", typeof(double));
-            dovTable.Columns.Add("s100b", typeof(Int32));
-            dovTable.Columns.Add("s110a", typeof(double));
-            dovTable.Columns.Add("s110b", typeof(Int32));
-            dovTable.Columns.Add("s115a", typeof(double));
-            dovTable.Columns.Add("s115b", typeof(Int32));
-            dovTable.Columns.Add("s120a", typeof(double));
-            dovTable.Columns.Add("s120b", typeof(Int32));
-            dovTable.Columns.Add("s130a", typeof(double));
-            dovTable.Columns.Add("s130b", typeof(Int32));
-            dovTable.Columns.Add("s140a", typeof(double));
-            dovTable.Columns.Add("s140b", typeof(Int32));
-            dovTable.Columns.Add("s150a", typeof(double));
-            dovTable.Columns.Add("s150b", typeof(Int32));
-            dovTable.Columns.Add("s160a", typeof(double));
-            dovTable.Columns.Add("s160b", typeof(Int32));
-
-            dovTable.Columns.Add("s200a", typeof(double));
-            dovTable.Columns.Add("s200b", typeof(Int32));
-            dovTable.Columns.Add("s210a", typeof(double));
-            dovTable.Columns.Add("s210b", typeof(Int32));
-            dovTable.Columns.Add("s220a", typeof(double));
-            dovTable.Columns.Add("s220b", typeof(Int32));
-            dovTable.Columns.Add("s230a", typeof(double));
-            dovTable.Columns.Add("s230b", typeof(Int32));
-            dovTable.Columns.Add("s240a", typeof(double));
-            dovTable.Columns.Add("s240b", typeof(Int32));
-
-            dovTable.Columns.Add("s300a", typeof(double));
-            dovTable.Columns.Add("s300b", typeof(Int32));
-            dovTable.Columns.Add("s305a", typeof(double));
-            dovTable.Columns.Add("s305b", typeof(Int32)); 
-            dovTable.Columns.Add("s310a", typeof(double));
-            dovTable.Columns.Add("s310b", typeof(Int32));
-            dovTable.Columns.Add("s315a", typeof(double));
-            dovTable.Columns.Add("s315b", typeof(Int32));
-
-            dovTable.Columns.Add("s320a", typeof(double));
-            dovTable.Columns.Add("s320b", typeof(Int32));
-            dovTable.Columns.Add("s325a", typeof(double));
-            dovTable.Columns.Add("s325b", typeof(Int32));
-            dovTable.Columns.Add("s330a", typeof(double));
-            dovTable.Columns.Add("s330b", typeof(Int32));
-            dovTable.Columns.Add("s335a", typeof(double));
-            dovTable.Columns.Add("s335b", typeof(Int32));
-
-            dovTable.Columns.Add("s340a", typeof(double));
-            dovTable.Columns.Add("s340b", typeof(Int32));
-            dovTable.Columns.Add("s345a", typeof(double));
-            dovTable.Columns.Add("s345b", typeof(Int32));
-            dovTable.Columns.Add("s350a", typeof(double));
-            dovTable.Columns.Add("s350b", typeof(Int32));
-            dovTable.Columns.Add("s355a", typeof(double));
-            dovTable.Columns.Add("s355b", typeof(Int32));
-
-            dovTable.Columns.Add("s400a", typeof(double));
-            dovTable.Columns.Add("s400b", typeof(Int32));
-            dovTable.Columns.Add("s410a", typeof(double));
-            dovTable.Columns.Add("s410b", typeof(Int32));
-            dovTable.Columns.Add("s420a", typeof(double));
-            dovTable.Columns.Add("s420b", typeof(Int32));
-            dovTable.Columns.Add("s430a", typeof(double));
-            dovTable.Columns.Add("s430b", typeof(Int32));
-            dovTable.Columns.Add("s440a", typeof(double));
-            dovTable.Columns.Add("s440b", typeof(Int32));
-            dovTable.Columns.Add("s450a", typeof(double));
-            dovTable.Columns.Add("s450b", typeof(Int32));
-            dovTable.Columns.Add("s460a", typeof(double));
-            dovTable.Columns.Add("s460b", typeof(Int32));
-
-            dovTable.Columns.Add("s510a", typeof(double));
-            dovTable.Columns.Add("s510b", typeof(Int32));
-            dovTable.Columns.Add("s520a", typeof(double));
-            dovTable.Columns.Add("s520b", typeof(Int32));
-            dovTable.Columns.Add("s530a", typeof(double));
-            dovTable.Columns.Add("s530b", typeof(Int32));
-            dovTable.Columns.Add("s540a", typeof(double));
-            dovTable.Columns.Add("s540b", typeof(Int32));
-
-            dovTable.Columns.Add("s600a", typeof(double));
-            dovTable.Columns.Add("s600b", typeof(Int32));
-            dovTable.Columns.Add("s610a", typeof(double));
-            dovTable.Columns.Add("s610b", typeof(Int32));
-
-            dovTable.Columns.Add("s700a", typeof(double));
-            dovTable.Columns.Add("s700b", typeof(Int32));
-            dovTable.Columns.Add("s710a", typeof(double));
-            dovTable.Columns.Add("s710b", typeof(Int32));
-            dovTable.Columns.Add("s720a", typeof(double));
-            dovTable.Columns.Add("s720b", typeof(Int32));
-            dovTable.Columns.Add("s730a", typeof(double));
-            dovTable.Columns.Add("s730b", typeof(Int32));
-
-            dovTable.Columns.Add("s800a", typeof(double));
-            dovTable.Columns.Add("s800b", typeof(Int32));
-            dovTable.Columns.Add("s810a", typeof(double));
-            dovTable.Columns.Add("s810b", typeof(Int32));
-            dovTable.Columns.Add("s820a", typeof(double));
-            dovTable.Columns.Add("s820b", typeof(Int32));
-            dovTable.Columns.Add("s840a", typeof(double));
-            dovTable.Columns.Add("s840b", typeof(Int32));
-
-            dovTable.Columns.Add("s1000a", typeof(double));
-            dovTable.Columns.Add("s1000b", typeof(Int32));
-            dovTable.Columns.Add("s1010a", typeof(double));
-            dovTable.Columns.Add("s1010b", typeof(Int32));
-            dovTable.Columns.Add("s1020a", typeof(double));
-            dovTable.Columns.Add("s1020b", typeof(Int32));
-            dovTable.Columns.Add("s1030a", typeof(double));
-            dovTable.Columns.Add("s1030b", typeof(Int32));
-            dovTable.Columns.Add("s1040a", typeof(double));
-            dovTable.Columns.Add("s1040b", typeof(Int32));
-            dovTable.Columns.Add("s1050a", typeof(double));
-            dovTable.Columns.Add("s1050b", typeof(Int32));
-
-            for (int i = 3; i < xRange.Columns.Count; i = i + 3)
-            {
-                DataRow row = dovTable.NewRow();
-                row["State"] = xRange.Cells[3, i].Value2;
-                row["s100a"] = xRange.Cells[26, i].Value2;
-                row["s100b"] = xRange.Cells[26, (i + 1)].Value2;
-                row["s110a"] = xRange.Cells[27, i].Value2;
-                row["s110b"] = xRange.Cells[27, (i + 1)].Value2;
-                row["s115a"] = xRange.Cells[28, i].Value2;
-                row["s115b"] = xRange.Cells[28, (i + 1)].Value2;
-                row["s120a"] = xRange.Cells[29, i].Value2;
-                row["s120b"] = xRange.Cells[29, (i + 1)].Value2;
-                row["s130a"] = xRange.Cells[30, i].Value2;
-                row["s130b"] = xRange.Cells[30, (i + 1)].Value2;
-                row["s140a"] = xRange.Cells[31, i].Value2;
-                row["s140b"] = xRange.Cells[31, (i + 1)].Value2;
-                row["s150a"] = xRange.Cells[32, i].Value2;
-                row["s150b"] = xRange.Cells[32, (i + 1)].Value2;
-                row["s160a"] = xRange.Cells[33, i].Value2;
-                row["s160b"] = xRange.Cells[33, (i + 1)].Value2;
-                row["s200a"] = xRange.Cells[37, i].Value2;
-                row["s200b"] = xRange.Cells[37, (i + 1)].Value2;
-                row["s210a"] = xRange.Cells[38, i].Value2;
-                row["s210b"] = xRange.Cells[38, (i + 1)].Value2;
-                row["s220a"] = xRange.Cells[39, i].Value2;
-                row["s220b"] = xRange.Cells[39, (i + 1)].Value2;
-                row["s230a"] = xRange.Cells[40, i].Value2;
-                row["s230b"] = xRange.Cells[40, (i + 1)].Value2;
-                row["s240a"] = xRange.Cells[41, i].Value2;
-                row["s240b"] = xRange.Cells[41, (i + 1)].Value2;
-                row["s300a"] = xRange.Cells[45, i].Value2;
-                row["s300b"] = xRange.Cells[45, (i + 1)].Value2;
-                row["s305a"] = xRange.Cells[46, i].Value2;
-                row["s305b"] = xRange.Cells[46, (i + 1)].Value2;
-                row["s310a"] = xRange.Cells[47, i].Value2;
-                row["s310b"] = xRange.Cells[47, (i + 1)].Value2;
-                row["s315a"] = xRange.Cells[48, i].Value2;
-                row["s315b"] = xRange.Cells[48, (i + 1)].Value2;
-                row["s320a"] = xRange.Cells[53, i].Value2;
-                row["s320b"] = xRange.Cells[53, (i + 1)].Value2;
-                row["s325a"] = xRange.Cells[54, i].Value2;
-                row["s325b"] = xRange.Cells[54, (i + 1)].Value2;
-                row["s330a"] = xRange.Cells[55, i].Value2;
-                row["s330b"] = xRange.Cells[55, (i + 1)].Value2;
-                row["s335a"] = xRange.Cells[56, i].Value2;
-                row["s335b"] = xRange.Cells[56, (i + 1)].Value2;
-                row["s340a"] = xRange.Cells[61, i].Value2;
-                row["s340b"] = xRange.Cells[61, (i + 1)].Value2;
-                row["s345a"] = xRange.Cells[62, i].Value2;
-                row["s345b"] = xRange.Cells[62, (i + 1)].Value2;
-                row["s350a"] = xRange.Cells[63, i].Value2;
-                row["s350b"] = xRange.Cells[63, (i + 1)].Value2;
-                row["s355a"] = xRange.Cells[64, i].Value2;
-                row["s355b"] = xRange.Cells[64, (i + 1)].Value2;
-                row["s400a"] = xRange.Cells[69, i].Value2;
-                row["s400b"] = xRange.Cells[69, (i + 1)].Value2;
-                row["s410a"] = xRange.Cells[70, i].Value2;
-                row["s410b"] = xRange.Cells[70, (i + 1)].Value2;
-                row["s420a"] = xRange.Cells[71, i].Value2;
-                row["s420b"] = xRange.Cells[71, (i + 1)].Value2;
-                row["s430a"] = xRange.Cells[72, i].Value2;
-                row["s430b"] = xRange.Cells[72, (i + 1)].Value2;
-                row["s440a"] = xRange.Cells[73, i].Value2;
-                row["s440b"] = xRange.Cells[73, (i + 1)].Value2;
-                row["s450a"] = xRange.Cells[74, i].Value2;
-                row["s450b"] = xRange.Cells[74, (i + 1)].Value2;
-                row["s460a"] = xRange.Cells[75, i].Value2;
-                row["s460b"] = xRange.Cells[75, (i + 1)].Value2;
-                row["s510a"] = xRange.Cells[79, i].Value2;
-                row["s510b"] = xRange.Cells[79, (i + 1)].Value2;
-                row["s520a"] = xRange.Cells[80, i].Value2;
-                row["s520b"] = xRange.Cells[80, (i + 1)].Value2;
-                row["s530a"] = xRange.Cells[81, i].Value2;
-                row["s530b"] = xRange.Cells[81, (i + 1)].Value2;
-                row["s540a"] = xRange.Cells[82, i].Value2;
-                row["s540b"] = xRange.Cells[82, (i + 1)].Value2;
-                row["s600a"] = xRange.Cells[87, i].Value2;
-                row["s600b"] = xRange.Cells[87, (i + 1)].Value2;
-                row["s610a"] = xRange.Cells[88, i].Value2;
-                row["s610b"] = xRange.Cells[88, (i + 1)].Value2;
-                row["s700a"] = xRange.Cells[94, i].Value2;
-                row["s700b"] = xRange.Cells[94, (i + 1)].Value2;
-                row["s710a"] = xRange.Cells[95, i].Value2;
-                row["s710b"] = xRange.Cells[95, (i + 1)].Value2;
-                row["s720a"] = xRange.Cells[96, i].Value2;
-                row["s720b"] = xRange.Cells[96, (i + 1)].Value2;
-                row["s730a"] = xRange.Cells[97, i].Value2;
-                row["s730b"] = xRange.Cells[97, (i + 1)].Value2;
-                row["s800a"] = xRange.Cells[100, i].Value2;
-                row["s800b"] = xRange.Cells[100, (i + 1)].Value2;
-                row["s810a"] = xRange.Cells[101, i].Value2;
-                row["s810b"] = xRange.Cells[101, (i + 1)].Value2;
-                row["s820a"] = xRange.Cells[102, i].Value2;
-                row["s820b"] = xRange.Cells[102, (i + 1)].Value2;
-                row["s840a"] = xRange.Cells[103, i].Value2;
-                row["s840b"] = xRange.Cells[103, (i + 1)].Value2;
-                row["s1000a"] = xRange.Cells[109, i].Value2;
-                row["s1000b"] = xRange.Cells[109, (i + 1)].Value2;
-                row["s1010a"] = xRange.Cells[110, i].Value2;
-                row["s1010b"] = xRange.Cells[110, (i + 1)].Value2;
-                row["s1020a"] = xRange.Cells[111, i].Value2;
-                row["s1020b"] = xRange.Cells[111, (i + 1)].Value2;
-                row["s1030a"] = xRange.Cells[112, i].Value2;
-                row["s1030b"] = xRange.Cells[112, (i + 1)].Value2;
-                row["s1040a"] = xRange.Cells[113, i].Value2;
-                row["s1040b"] = xRange.Cells[113, (i + 1)].Value2;
-                row["s1050a"] = xRange.Cells[114, i].Value2;
-                row["s1050b"] = xRange.Cells[114, (i + 1)].Value2;
-                dovTable.Rows.Add(row);
-                progressBar1.PerformStep();
-            }
-
-            xBook.Close(false, Missing.Value, Missing.Value);
-            return dovTable;
-        }
-
-        private DataTable CreateVillageP3Data (DataTable vilData, ex.Application xApp)
+        private DataTable CreateVillageP3Data (DataTable vilData)
         {
             DataView view = new DataView(vilData);
             view.Sort = "State ASC, Pool Number ASC";
@@ -465,81 +461,15 @@ namespace NMLS_Report
 
             DataTable villageP3 = new DataTable("Vil Page 3");
 
-            villageP3.Columns.Add("State", typeof(string));
-            villageP3.Columns.Add("s100a", typeof(double));
-            villageP3.Columns.Add("s100b", typeof(Int32));
-            villageP3.Columns.Add("s110a", typeof(double));
-            villageP3.Columns.Add("s110b", typeof(Int32));
-            villageP3.Columns.Add("s115a", typeof(double));
-            villageP3.Columns.Add("s115b", typeof(Int32));
-            villageP3.Columns.Add("s120a", typeof(double));
-            villageP3.Columns.Add("s120b", typeof(Int32));
-            villageP3.Columns.Add("s130a", typeof(double));
-            villageP3.Columns.Add("s130b", typeof(Int32));
-            villageP3.Columns.Add("s140a", typeof(double));
-            villageP3.Columns.Add("s140b", typeof(Int32));
-            villageP3.Columns.Add("s150a", typeof(double));
-            villageP3.Columns.Add("s150b", typeof(Int32));
-            villageP3.Columns.Add("s160a", typeof(double));
-            villageP3.Columns.Add("s160b", typeof(Int32));
-
-            villageP3.Columns.Add("s200a", typeof(double));
-            villageP3.Columns.Add("s200b", typeof(Int32));
-            villageP3.Columns.Add("s210a", typeof(double));
-            villageP3.Columns.Add("s210b", typeof(Int32));
-            villageP3.Columns.Add("s220a", typeof(double));
-            villageP3.Columns.Add("s220b", typeof(Int32));
-            villageP3.Columns.Add("s230a", typeof(double));
-            villageP3.Columns.Add("s230b", typeof(Int32));
-            villageP3.Columns.Add("s240a", typeof(double));
-            villageP3.Columns.Add("s240b", typeof(Int32));
-
-            villageP3.Columns.Add("s300a", typeof(double));
-            villageP3.Columns.Add("s300b", typeof(Int32));
-            villageP3.Columns.Add("s305a", typeof(double));
-            villageP3.Columns.Add("s305b", typeof(Int32));
-            villageP3.Columns.Add("s310a", typeof(double));
-            villageP3.Columns.Add("s310b", typeof(Int32));
-            villageP3.Columns.Add("s315a", typeof(double));
-            villageP3.Columns.Add("s315b", typeof(Int32));
-
-            villageP3.Columns.Add("s320a", typeof(double));
-            villageP3.Columns.Add("s320b", typeof(Int32));
-            villageP3.Columns.Add("s325a", typeof(double));
-            villageP3.Columns.Add("s325b", typeof(Int32));
-            villageP3.Columns.Add("s330a", typeof(double));
-            villageP3.Columns.Add("s330b", typeof(Int32));
-            villageP3.Columns.Add("s335a", typeof(double));
-            villageP3.Columns.Add("s335b", typeof(Int32));
-
-            villageP3.Columns.Add("s340a", typeof(double));
-            villageP3.Columns.Add("s340b", typeof(Int32));
-            villageP3.Columns.Add("s345a", typeof(double));
-            villageP3.Columns.Add("s345b", typeof(Int32));
-            villageP3.Columns.Add("s350a", typeof(double));
-            villageP3.Columns.Add("s350b", typeof(Int32));
-            villageP3.Columns.Add("s355a", typeof(double));
-            villageP3.Columns.Add("s355b", typeof(Int32));
-
-            villageP3.Columns.Add("s400a", typeof(double));
-            villageP3.Columns.Add("s400b", typeof(Int32));
-            villageP3.Columns.Add("s410a", typeof(double));
-            villageP3.Columns.Add("s410b", typeof(Int32));
-            villageP3.Columns.Add("s420a", typeof(double));
-            villageP3.Columns.Add("s420b", typeof(Int32));
-            villageP3.Columns.Add("s430a", typeof(double));
-            villageP3.Columns.Add("s430b", typeof(Int32));
-            villageP3.Columns.Add("s440a", typeof(double));
-            villageP3.Columns.Add("s440b", typeof(Int32));
-            villageP3.Columns.Add("s450a", typeof(double));
-            villageP3.Columns.Add("s450b", typeof(Int32));
-            villageP3.Columns.Add("s460a", typeof(double));
-            villageP3.Columns.Add("s460b", typeof(Int32));
-
+            villageP3.Columns.Add("State", typeof(String));
             villageP3.Columns.Add("s510a", typeof(Double));
             villageP3.Columns.Add("s510b", typeof(Int32));
             villageP3.Columns.Add("s520a", typeof(Double));
             villageP3.Columns.Add("s520b", typeof(Int32));
+            villageP3.Columns.Add("s530a", typeof(Double));
+            villageP3.Columns.Add("s530b", typeof(Int32));
+            villageP3.Columns.Add("s540a", typeof(Double));
+            villageP3.Columns.Add("s540b", typeof(Int32));
 
             villageP3.Columns.Add("s600a", typeof(Double));
             villageP3.Columns.Add("s600b", typeof(Int32));
@@ -550,8 +480,19 @@ namespace NMLS_Report
             villageP3.Columns.Add("s700b", typeof(Int32));
             villageP3.Columns.Add("s710a", typeof(Double));
             villageP3.Columns.Add("s710b", typeof(Int32));
+            villageP3.Columns.Add("s720a", typeof(Double));
+            villageP3.Columns.Add("s720b", typeof(Int32));
             villageP3.Columns.Add("s730a", typeof(Double));
             villageP3.Columns.Add("s730b", typeof(Int32));
+
+            villageP3.Columns.Add("s800a", typeof(Double));
+            villageP3.Columns.Add("s800b", typeof(Int32));
+            villageP3.Columns.Add("s810a", typeof(Double));
+            villageP3.Columns.Add("s810b", typeof(Int32));
+            villageP3.Columns.Add("s820a", typeof(Double));
+            villageP3.Columns.Add("s820b", typeof(Int32));
+            villageP3.Columns.Add("s840a", typeof(Double));
+            villageP3.Columns.Add("s840b", typeof(Int32));
 
             villageP3.Columns.Add("s1000a", typeof(Double));
             villageP3.Columns.Add("s1000b", typeof(Int32));
@@ -585,6 +526,8 @@ namespace NMLS_Report
                         selectedRow["s520b"] = (Int32)selectedRow["s520b"] + 1;
                     }
 
+
+
                     if ((char)row["ARM"] == 'N')
                     {
                         selectedRow["s600a"] = (Double)selectedRow["s600a"] + (Double)Math.Round((double)row["Unpaid Balance"]);
@@ -596,6 +539,7 @@ namespace NMLS_Report
                         selectedRow["s610b"] = (Int32)selectedRow["s610b"] + 1;
                     }
 
+
                     if((string)row["Type"] == "VA RESIDENTIAL" || (string)row["Type"] == "FHA RESIDENTIAL" || (string)row["Type"] == "RHS")
                     {
                         selectedRow["s700a"] = (Double)selectedRow["s700a"] + (Double)Math.Round((double)row["Unpaid Balance"]);
@@ -605,6 +549,11 @@ namespace NMLS_Report
                     {
                         selectedRow["s710a"] = (Double)selectedRow["s710a"] + (Double)Math.Round((double)row["Unpaid Balance"]);
                         selectedRow["s710b"] = (Int32)selectedRow["s710b"] + 1;
+                    }
+                    else if ((string)row["Type"] == "CONVENTIONAL NON CONFORMING")
+                    {
+                        selectedRow["s720a"] = (Double)selectedRow["s710a"] + (Double)Math.Round((double)row["Unpaid Balance"]);
+                        selectedRow["s720b"] = (Int32)selectedRow["s710b"] + 1;
                     }
                     else
                     {
@@ -663,6 +612,12 @@ namespace NMLS_Report
                         newRow["s520b"] = 1;
                     }
 
+
+                    newRow["s530a"] = 0;
+                    newRow["s530b"] = 0;
+                    newRow["s540a"] = 0;
+                    newRow["s540b"] = 0;
+
                     if ((char)row["ARM"] == 'N')
                     {
                         newRow["s600a"] = (Double)Math.Round((double)row["Unpaid Balance"]);
@@ -684,6 +639,8 @@ namespace NMLS_Report
                         newRow["s700b"] = 1;
                         newRow["s710a"] = 0;
                         newRow["s710b"] = 0;
+                        newRow["s720a"] = 0;
+                        newRow["s720b"] = 0;
                         newRow["s730a"] = 0;
                         newRow["s730b"] = 0;
                     }
@@ -693,6 +650,19 @@ namespace NMLS_Report
                         newRow["s700b"] = 0;
                         newRow["s710a"] = (Double)Math.Round((double)row["Unpaid Balance"]);
                         newRow["s710b"] = 1;
+                        newRow["s720a"] = 0;
+                        newRow["s720b"] = 0;
+                        newRow["s730a"] = 0;
+                        newRow["s730b"] = 0;
+                    }
+                    else if ((string)row["Type"] == "CONVENTIONAL NON CONFORMING")
+                    {
+                        newRow["s700a"] = 0;
+                        newRow["s700b"] = 0;
+                        newRow["s710a"] = 0;
+                        newRow["s710b"] = 0;
+                        newRow["s720a"] = (Double)Math.Round((double)row["Unpaid Balance"]);
+                        newRow["s720b"] = 1;
                         newRow["s730a"] = 0;
                         newRow["s730b"] = 0;
                     }
@@ -702,9 +672,21 @@ namespace NMLS_Report
                         newRow["s700b"] = 0;
                         newRow["s710a"] = 0;
                         newRow["s710b"] = 0;
+                        newRow["s720a"] = 0;
+                        newRow["s720b"] = 0;
                         newRow["s730a"] = (Double)Math.Round((double)row["Unpaid Balance"]);
                         newRow["s730b"] = 1;
                     }
+
+
+                    newRow["s800a"] = 0;
+                    newRow["s800b"] = 0;
+                    newRow["s810a"] = 0;
+                    newRow["s810b"] = 0;
+                    newRow["s820a"] = 0;
+                    newRow["s820b"] = 0;
+                    newRow["s840a"] = 0;
+                    newRow["s840b"] = 0;
 
                     if (LTV <= 0.6)
                     {
@@ -801,84 +783,6 @@ namespace NMLS_Report
                 }
 
                 progressBar1.PerformStep();
-            }
-            if (!String.IsNullOrEmpty(VLoanModTB.Text))
-            {
-                ex.Workbook xBook = xApp.Workbooks.Open(VLoanModTB.Text, 0, true, 5, "");
-                ex.Worksheet xSheet = xBook.Worksheets[1];
-                ex.Range xRange = xSheet.UsedRange;
-
-                for (int i = 3; i < xRange.Columns.Count; i = i + 3)
-                {
-                    if (villageP3.Select("State = '" + xRange.Cells[24, i].Value2() + "'").Count != 0)
-                    {
-                        DataRow row = villageP3.Select("State = '" + xRange.Cells[24, i].Value2() + "'").First();
-                        row["s100a"] = xRange.Cells[26, i].Value2();
-                        row["s100b"] = xRange.Cells[26, (i + 1)].Value2();
-                        row["s110a"] = xRange.Cells[27, i].Value2();
-                        row["s110b"] = xRange.Cells[27, (i + 1)].Value2();
-                        row["s115a"] = xRange.Cells[28, i].Value2();
-                        row["s115b"] = xRange.Cells[28, (i + 1)].Value2();
-                        row["s120a"] = xRange.Cells[29, i].Value2();
-                        row["s120b"] = xRange.Cells[29, (i + 1)].Value2();
-                        row["s130a"] = xRange.Cells[30, i].Value2();
-                        row["s130b"] = xRange.Cells[30, (i + 1)].Value2();
-                        row["s140a"] = xRange.Cells[31, i].Value2();
-                        row["s140b"] = xRange.Cells[31, (i + 1)].Value2();
-                        row["s150a"] = xRange.Cells[32, i].Value2();
-                        row["s150b"] = xRange.Cells[32, (i + 1)].Value2();
-                        row["s160a"] = xRange.Cells[33, i].Value2();
-                        row["s160b"] = xRange.Cells[33, (i + 1)].Value2();
-                        row["s200a"] = xRange.Cells[37, i].Value2();
-                        row["s200b"] = xRange.Cells[37, (i + 1)].Value2();
-                        row["s210a"] = xRange.Cells[38, i].Value2();
-                        row["s210b"] = xRange.Cells[38, (i + 1)].Value2();
-                        row["s220a"] = xRange.Cells[39, i].Value2();
-                        row["s220b"] = xRange.Cells[39, (i + 1)].Value2();
-                        row["s230a"] = xRange.Cells[40, i].Value2();
-                        row["s230b"] = xRange.Cells[40, (i + 1)].Value2();
-                        row["s240a"] = xRange.Cells[41, i].Value2();
-                        row["s240b"] = xRange.Cells[41, (i + 1)].Value2();
-                        row["s300a"] = xRange.Cells[45, i].Value2();
-                        row["s300b"] = xRange.Cells[45, (i + 1)].Value2();
-                        row["s305a"] = xRange.Cells[46, i].Value2();
-                        row["s305b"] = xRange.Cells[46, (i + 1)].Value2();
-                        row["s310a"] = xRange.Cells[47, i].Value2();
-                        row["s310b"] = xRange.Cells[47, (i + 1)].Value2();
-                        row["s315a"] = xRange.Cells[48, i].Value2();
-                        row["s315b"] = xRange.Cells[48, (i + 1)].Value2();
-                        row["s320a"] = xRange.Cells[52, i].Value2();
-                        row["s320b"] = xRange.Cells[52, (i + 1)].Value2();
-                        row["s325a"] = xRange.Cells[53, i].Value2();
-                        row["s325b"] = xRange.Cells[53, (i + 1)].Value2();
-                        row["s330a"] = xRange.Cells[54, i].Value2();
-                        row["s330b"] = xRange.Cells[54, (i + 1)].Value2();
-                        row["s335a"] = xRange.Cells[55, i].Value2();
-                        row["s335b"] = xRange.Cells[55, (i + 1)].Value2();
-                        row["s340a"] = xRange.Cells[59, i].Value2();
-                        row["s340b"] = xRange.Cells[59, (i + 1)].Value2();
-                        row["s345a"] = xRange.Cells[60, i].Value2();
-                        row["s345b"] = xRange.Cells[60, (i + 1)].Value2();
-                        row["s350a"] = xRange.Cells[61, i].Value2();
-                        row["s350b"] = xRange.Cells[61, (i + 1)].Value2();
-                        row["s355a"] = xRange.Cells[62, i].Value2();
-                        row["s355b"] = xRange.Cells[62, (i + 1)].Value2();
-                        row["s400a"] = xRange.Cells[66, i].Value2();
-                        row["s400b"] = xRange.Cells[66, (i + 1)].Value2();
-                        row["s410a"] = xRange.Cells[67, i].Value2();
-                        row["s410b"] = xRange.Cells[67, (i + 1)].Value2();
-                        row["s420a"] = xRange.Cells[68, i].Value2();
-                        row["s420b"] = xRange.Cells[68, (i + 1)].Value2();
-                        row["s430a"] = xRange.Cells[69, i].Value2();
-                        row["s430b"] = xRange.Cells[69, (i + 1)].Value2();
-                        row["s440a"] = xRange.Cells[70, i].Value2();
-                        row["s440b"] = xRange.Cells[70, (i + 1)].Value2();
-                        row["s450a"] = xRange.Cells[71, i].Value2();
-                        row["s450b"] = xRange.Cells[71, (i + 1)].Value2();
-                        row["s460a"] = xRange.Cells[72, i].Value2();
-                        row["s460b"] = xRange.Cells[72, (i + 1)].Value2();
-                    }
-                }
             }
 
             return villageP3;
@@ -1003,130 +907,15 @@ namespace NMLS_Report
             File.Delete(Environment.GetFolderPath(Environment.SpecialFolder.Desktop) + "\\fake.csv");
         }
 
-        private DataTable MergePage3Totals(DataTable dovTable, DataTable vilTable)
-        {
-            DataTable newTable = dovTable.Copy();
-            newTable.TableName = "Combined Table";
-            
-            foreach (DataRow row in vilTable.Rows)
-            {
-                DataRow selectedRow = newTable.Select("State = '" + (string)row["State"] + "'").First();
-                if (!string.IsNullOrEmpty(VLoanModTB.Text))
-                {
-                    selectedRow["s100a"] = (double)selectedRow["s100a"] + (double)row["s100a"];
-                    selectedRow["s100b"] = (int)selectedRow["s100b"] + (int)row["s100b"];
-                    selectedRow["s110a"] = (double)selectedRow["s110a"] + (double)row["s110a"];
-                    selectedRow["s110b"] = (int)selectedRow["s110b"] + (int)row["s110b"];
-                    selectedRow["s115a"] = (double)selectedRow["s115a"] + (double)row["s115a"];
-                    selectedRow["s115b"] = (int)selectedRow["s115b"] + (int)row["s115b"];
-                    selectedRow["s120a"] = (double)selectedRow["s120a"] + (double)row["s120a"];
-                    selectedRow["s120b"] = (int)selectedRow["s120b"] + (int)row["s120b"];
-                    selectedRow["s130a"] = (double)selectedRow["s130a"] + (double)row["s130a"];
-                    selectedRow["s130b"] = (int)selectedRow["s130b"] + (int)row["s130b"];
-                    selectedRow["s140a"] = (double)selectedRow["s140a"] + (double)row["s140a"];
-                    selectedRow["s140b"] = (int)selectedRow["s140b"] + (int)row["s140b"];
-                    selectedRow["s150a"] = (double)selectedRow["s150a"] + (double)row["s150a"];
-                    selectedRow["s150b"] = (int)selectedRow["s150b"] + (int)row["s150b"];
-                    selectedRow["s160a"] = (double)selectedRow["s160a"] + (double)row["s160a"];
-                    selectedRow["s160b"] = (int)selectedRow["s160b"] + (int)row["s160b"];
-
-                    selectedRow["s200a"] = (double)selectedRow["s200a"] + (double)row["s200a"];
-                    selectedRow["s200b"] = (int)selectedRow["s200b"] + (int)row["s200b"];
-                    selectedRow["s210a"] = (double)selectedRow["s210a"] + (double)row["s210a"];
-                    selectedRow["s210b"] = (int)selectedRow["s210b"] + (int)row["s210b"];
-                    selectedRow["s220a"] = (double)selectedRow["s220a"] + (double)row["s220a"];
-                    selectedRow["s220b"] = (int)selectedRow["s220b"] + (int)row["s220b"];
-                    selectedRow["s230a"] = (double)selectedRow["s230a"] + (double)row["s230a"];
-                    selectedRow["s230b"] = (int)selectedRow["s230b"] + (int)row["s230b"];
-                    selectedRow["s240a"] = (double)selectedRow["s240a"] + (double)row["s240a"];
-                    selectedRow["s240b"] = (int)selectedRow["s240b"] + (int)row["s240b"];
-
-                    selectedRow["s300a"] = (double)selectedRow["s300a"] + (double)row["s300a"];
-                    selectedRow["s300b"] = (int)selectedRow["s300b"] + (int)row["s300b"];
-                    selectedRow["s305a"] = (double)selectedRow["s305a"] + (double)row["s305a"];
-                    selectedRow["s305b"] = (int)selectedRow["s305b"] + (int)row["s305b"];
-                    selectedRow["s310a"] = (double)selectedRow["s310a"] + (double)row["s310a"];
-                    selectedRow["s310b"] = (int)selectedRow["s310b"] + (int)row["s310b"];
-                    selectedRow["s315a"] = (double)selectedRow["s315a"] + (double)row["s315a"];
-                    selectedRow["s315b"] = (int)selectedRow["s315b"] + (int)row["s315b"];
-
-                    selectedRow["s320a"] = (double)selectedRow["s320a"] + (double)row["s320a"];
-                    selectedRow["s320b"] = (int)selectedRow["s320b"] + (int)row["s320b"];
-                    selectedRow["s325a"] = (double)selectedRow["s325a"] + (double)row["s325a"];
-                    selectedRow["s325b"] = (int)selectedRow["s325b"] + (int)row["s325b"];
-                    selectedRow["s330a"] = (double)selectedRow["s330a"] + (double)row["s330a"];
-                    selectedRow["s330b"] = (int)selectedRow["s330b"] + (int)row["s330b"];
-                    selectedRow["s335a"] = (double)selectedRow["s335a"] + (double)row["s335a"];
-                    selectedRow["s335b"] = (int)selectedRow["s335b"] + (int)row["s335b"];
-
-                    selectedRow["s340a"] = (double)selectedRow["s340a"] + (double)row["s340a"];
-                    selectedRow["s340b"] = (int)selectedRow["s340b"] + (int)row["s340b"];
-                    selectedRow["s345a"] = (double)selectedRow["s345a"] + (double)row["s345a"];
-                    selectedRow["s345b"] = (int)selectedRow["s345b"] + (int)row["s345b"];
-                    selectedRow["s350a"] = (double)selectedRow["s350a"] + (double)row["s350a"];
-                    selectedRow["s350b"] = (int)selectedRow["s350b"] + (int)row["s350b"];
-                    selectedRow["s355a"] = (double)selectedRow["s355a"] + (double)row["s355a"];
-                    selectedRow["s355b"] = (int)selectedRow["s355b"] + (int)row["s355b"];
-
-                    selectedRow["s400a"] = (double)selectedRow["s400a"] + (double)row["s400a"];
-                    selectedRow["s400b"] = (int)selectedRow["s400b"] + (int)row["s400b"];
-                    selectedRow["s410a"] = (double)selectedRow["s410a"] + (double)row["s410a"];
-                    selectedRow["s410b"] = (int)selectedRow["s410b"] + (int)row["s410b"];
-                    selectedRow["s420a"] = (double)selectedRow["s420a"] + (double)row["s420a"];
-                    selectedRow["s420b"] = (int)selectedRow["s420b"] + (int)row["s420b"];
-                    selectedRow["s430a"] = (double)selectedRow["s430a"] + (double)row["s430a"];
-                    selectedRow["s430b"] = (int)selectedRow["s430b"] + (int)row["s430b"];
-                    selectedRow["s440a"] = (double)selectedRow["s440a"] + (double)row["s440a"];
-                    selectedRow["s440b"] = (int)selectedRow["s440b"] + (int)row["s440b"];
-                    selectedRow["s450a"] = (double)selectedRow["s450a"] + (double)row["s450a"];
-                    selectedRow["s450b"] = (int)selectedRow["s450b"] + (int)row["s450b"];
-                    selectedRow["s460a"] = (double)selectedRow["s460a"] + (double)row["s460a"];
-                    selectedRow["s460b"] = (int)selectedRow["s460b"] + (int)row["s460b"];
-                }
-                selectedRow["s510a"] = (double)selectedRow["s510a"] + (double)row["s510a"];
-                selectedRow["s510b"] = (int)selectedRow["s510b"] + (int)row["s510b"];
-                selectedRow["s520a"] = (double)selectedRow["s520a"] + (double)row["s520a"];
-                selectedRow["s520b"] = (int)selectedRow["s520b"] + (int)row["s520b"];
-                selectedRow["s600a"] = (double)selectedRow["s600a"] + (double)row["s600a"];
-                selectedRow["s600b"] = (int)selectedRow["s600b"] + (int)row["s600b"];
-                selectedRow["s610a"] = (double)selectedRow["s610a"] + (double)row["s610a"];
-                selectedRow["s610b"] = (int)selectedRow["s610b"] + (int)row["s610b"];
-                selectedRow["s700a"] = (double)selectedRow["s700a"] + (double)row["s700a"];
-                selectedRow["s700b"] = (int)selectedRow["s700b"] + (int)row["s700b"];
-                selectedRow["s710a"] = (double)selectedRow["s710a"] + (double)row["s710a"];
-                selectedRow["s710b"] = (int)selectedRow["s710b"] + (int)row["s710b"];
-                selectedRow["s730a"] = (double)selectedRow["s730a"] + (double)row["s730a"];
-                selectedRow["s730b"] = (int)selectedRow["s730b"] + (int)row["s730b"];
-                selectedRow["s1000a"] = (double)selectedRow["s1000a"] + (double)row["s1000a"];
-                selectedRow["s1000b"] = (int)selectedRow["s1000b"] + (int)row["s1000b"];
-                selectedRow["s1010a"] = (double)selectedRow["s1010a"] + (double)row["s1010a"];
-                selectedRow["s1010b"] = (int)selectedRow["s1010b"] + (int)row["s1010b"];
-                selectedRow["s1020a"] = (double)selectedRow["s1020a"] + (double)row["s1020a"];
-                selectedRow["s1020b"] = (int)selectedRow["s1020b"] + (int)row["s1020b"];
-                selectedRow["s1030a"] = (double)selectedRow["s1030a"] + (double)row["s1030a"];
-                selectedRow["s1030b"] = (int)selectedRow["s1030b"] + (int)row["s1030b"];
-                selectedRow["s1040a"] = (double)selectedRow["s1040a"] + (double)row["s1040a"];
-                selectedRow["s1040b"] = (int)selectedRow["s1040b"] + (int)row["s1040b"];
-                selectedRow["s1050a"] = (double)selectedRow["s1050a"] + (double)row["s1050a"];
-                selectedRow["s1050b"] = (int)selectedRow["s1050b"] + (int)row["s1050b"];
-            }
-            return newTable;
-        }
-
         private void ChromeBrowse (ChromeDriver driver, DataTable table)
         {
             string state;
-            WebDriverWait wait = new WebDriverWait(driver, timeout: TimeSpan.FromMilliseconds(100.00));
+            WebDriverWait wait = new WebDriverWait(driver, timeout: TimeSpan.FromSeconds(30));
 
             //Login page
             driver.Navigate().GoToUrl("https://www.statemortgageregistry.com/Public/Login.aspx");
             wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").Equals("complete"));
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[2]/table/tbody/tr[2]/td[2]/input").SendKeys("TimpsonA2");
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[2]/table/tbody/tr[3]/td[2]/input").SendKeys("CapitalVillage12345!");
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/input[1]").Submit();
-            //EULA page
-            wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").Equals("complete"));
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/input[2]").Submit();
+            MessageBox.Show("Login to NMLS");
             //MCR Quarter selection page
             driver.Navigate().GoToUrl("https://www.statemortgageregistry.com/FormFiling/MCR/MCRFilings.aspx");
             driver.FindElementByXPath("/html/body/form/div[6]/span/div[2]/div[3]/div/table/tbody/tr[1]/td[1]/a/img").Click();
@@ -1138,7 +927,7 @@ namespace NMLS_Report
 
             for (int i = 1; i < totalRows; i++)
             {
-                wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").Equals("complete"));
+                Thread.Sleep(3000);
                 var nmlsTable = driver.FindElementByXPath("/html/body/form/div[6]/span/div[2]/div[3]/div[1]/table");
                 List<IWebElement> tableRows = new List<IWebElement>(nmlsTable.FindElements(By.TagName("tr")));
                 List<IWebElement> columns = new List<IWebElement>(tableRows[i].FindElements(By.TagName("td")));
@@ -1334,6 +1123,7 @@ namespace NMLS_Report
         {
             DataRow selectedRow = table.Select("State = '" + state + "'").First();
 
+            Thread.Sleep(3000);
             driver.FindElementByXPath("/html/body/form/ul/li[5]/a").Click();
             try
             {
@@ -1344,167 +1134,33 @@ namespace NMLS_Report
 
             }
             wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").Equals("complete"));
+            Thread.Sleep(3000);
 
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[2]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[2]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s100a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[2]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[2]/td[4]/input").SendKeys(selectedRow["s100b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[3]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[3]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s110a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[3]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[3]/td[4]/input").SendKeys(selectedRow["s110b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[4]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[4]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s115a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[4]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[4]/td[4]/input").SendKeys(selectedRow["s115b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[5]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[5]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s120a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[5]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[5]/td[4]/input").SendKeys(selectedRow["s120b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[6]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[6]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s130a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[6]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[6]/td[4]/input").SendKeys(selectedRow["s130b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[7]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[7]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s140a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[7]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[7]/td[4]/input").SendKeys(selectedRow["s140b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[8]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[8]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s150a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[8]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[8]/td[4]/input").SendKeys(selectedRow["s150b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[9]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[9]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s160a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[9]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[9]/td[4]/input").SendKeys(selectedRow["s160b"].ToString());
-
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[12]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[12]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s200a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[12]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[12]/td[4]/input").SendKeys(selectedRow["s200b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[13]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[13]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s210a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[13]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[13]/td[4]/input").SendKeys(selectedRow["s210b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[14]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[14]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s220a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[14]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[14]/td[4]/input").SendKeys(selectedRow["s220b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[15]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[15]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s230a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[15]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[15]/td[4]/input").SendKeys(selectedRow["s230b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[16]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[16]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s240a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[16]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[16]/td[4]/input").SendKeys(selectedRow["s240b"].ToString());
-
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[19]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[19]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s300a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[19]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[19]/td[4]/input").SendKeys(selectedRow["s300b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[20]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[20]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s305a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[20]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[20]/td[4]/input").SendKeys(selectedRow["s305b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[21]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[21]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s310a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[21]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[21]/td[4]/input").SendKeys(selectedRow["s310b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[22]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[22]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s315a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[22]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[22]/td[4]/input").SendKeys(selectedRow["s315b"].ToString());
-
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[25]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[25]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s320a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[25]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[25]/td[4]/input").SendKeys(selectedRow["s320b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[26]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[26]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s325a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[26]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[26]/td[4]/input").SendKeys(selectedRow["s325b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[27]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[27]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s330a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[27]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[27]/td[4]/input").SendKeys(selectedRow["s330b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[28]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[28]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s335a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[28]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[28]/td[4]/input").SendKeys(selectedRow["s335b"].ToString());
-
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[31]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[31]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s340a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[31]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[31]/td[4]/input").SendKeys(selectedRow["s340b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[32]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[32]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s345a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[32]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[32]/td[4]/input").SendKeys(selectedRow["s345b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[33]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[33]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s350a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[33]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[33]/td[4]/input").SendKeys(selectedRow["s350b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[34]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[34]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s355a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[34]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[34]/td[4]/input").SendKeys(selectedRow["s355b"].ToString());
-
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[37]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[37]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s400a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[37]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[37]/td[4]/input").SendKeys(selectedRow["s400b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[38]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[38]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s410a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[38]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[38]/td[4]/input").SendKeys(selectedRow["s410b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[39]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[39]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s420a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[39]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[39]/td[4]/input").SendKeys(selectedRow["s420b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[40]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[40]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s430a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[40]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[40]/td[4]/input").SendKeys(selectedRow["s430b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[41]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[41]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s440a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[41]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[41]/td[4]/input").SendKeys(selectedRow["s440b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[42]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[42]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s450a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[42]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[42]/td[4]/input").SendKeys(selectedRow["s450b"].ToString());
-
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[44]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[44]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s460a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[44]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[44]/td[4]/input").SendKeys(selectedRow["s460b"].ToString());
-
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[47]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[47]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s510a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[47]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[47]/td[4]/input").SendKeys(selectedRow["s510b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[48]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[48]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s520a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[48]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[48]/td[4]/input").SendKeys(selectedRow["s520b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[49]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[49]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s530a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[49]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[49]/td[4]/input").SendKeys(selectedRow["s530b"].ToString());
             driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[50]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[50]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s540a"]).ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[50]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s510a"]).ToString());
             driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[50]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[50]/td[4]/input").SendKeys(selectedRow["s540b"].ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[50]/td[4]/input").SendKeys(selectedRow["s510b"].ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[51]/td[3]/input").Clear();
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[51]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s520a"]).ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[51]/td[4]/input").Clear();
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[51]/td[4]/input").SendKeys(selectedRow["s520b"].ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[52]/td[3]/input").Clear();
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[52]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s530a"]).ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[52]/td[4]/input").Clear();
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[52]/td[4]/input").SendKeys(selectedRow["s530b"].ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[53]/td[3]/input").Clear();
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[53]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s540a"]).ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[53]/td[4]/input").Clear();
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[53]/td[4]/input").SendKeys(selectedRow["s540b"].ToString());
 
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[54]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[54]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s600a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[54]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[54]/td[4]/input").SendKeys(selectedRow["s600b"].ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[55]/td[3]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[55]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s610a"]).ToString());
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[55]/td[4]/input").Clear();
-            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[55]/td[4]/input").SendKeys(selectedRow["s610b"].ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[57]/td[3]/input").Clear();
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[57]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s600a"]).ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[57]/td[4]/input").Clear();
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[57]/td[4]/input").SendKeys(selectedRow["s600b"].ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[58]/td[3]/input").Clear();
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[58]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s610a"]).ToString());
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[58]/td[4]/input").Clear();
+            driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[1]/tbody/tr[58]/td[4]/input").SendKeys(selectedRow["s610b"].ToString());
 
             driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[2]/tbody/tr[2]/td[3]/input").Clear();
             driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[2]/tbody/tr[2]/td[3]/input").SendKeys(Math.Round((double)selectedRow["s700a"]).ToString());
@@ -1566,7 +1222,19 @@ namespace NMLS_Report
             driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[2]/table[3]/tbody/tr[7]/td[4]/input").SendKeys(selectedRow["s1050b"].ToString());
 
             driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/div[3]/div/input").Submit();
-            driver.FindElementByXPath("/html/body/form/ul/li[6]/a").Click();
+            wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").Equals("complete"));
+            if (!SkipCB.Checked)
+            {
+                try
+                {
+                    driver.FindElementByXPath("/html/body/form/ul/li[6]/a").Click();
+                }
+                catch
+                {
+                    Thread.Sleep(3000);
+                    driver.FindElementByXPath("/html/body/form/ul/li[6]/a").Click();
+                }
+            }
             try
             {
                 driver.SwitchTo().Alert().Accept();
@@ -1581,7 +1249,15 @@ namespace NMLS_Report
             {
                 driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/p[1]/a[2]").Click();
                 wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").Equals("complete"));
-                IWebElement button = driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/table/tbody/tr/td[2]/input");
+                try
+                {
+                    IWebElement button = driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/table/tbody/tr/td[2]/input");
+                }
+                catch
+                {
+                    Thread.Sleep(3000);
+                    IWebElement button = driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/table/tbody/tr/td[2]/input");
+                }
 
                 if (File.Exists(Environment.GetFolderPath(Environment.SpecialFolder.Desktop) + "\\Village Folder\\" + state + ".csv"))
                 {
@@ -1589,35 +1265,18 @@ namespace NMLS_Report
                 }
 
                 driver.FindElementByXPath("/html/body/form/div[6]/span/div[4]/input[1]").Submit();
-                driver.FindElementByXPath("/html/body/form/ul/li[8]/a").Click();
-                wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").Equals("complete"));
-
-                driver.FindElementByXPath("/html/body/form/div[6]/span/div[3]/p[1]/a[2]").Click();
-                wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").Equals("complete"));
-
-                if (File.Exists(Environment.GetFolderPath(Environment.SpecialFolder.Desktop) + "\\Dovenmuhle Folder\\" + state + ".csv"))
-                {
-                    MessageBox.Show("upload Dovenmuhle " + state + " File");
-                }
-
-                driver.FindElementByXPath("/html/body/form/div[6]/span/div[4]/input[1]").Submit();
             }
-
-            driver.FindElementByXPath("/html/body/form/ul/li[1]/a").Click();
+            try
+            {
+                driver.FindElementByXPath("/html/body/form/ul/li[1]/a").Click();
+            }
+            catch
+            {
+                Thread.Sleep(3000);
+                driver.FindElementByXPath("/html/body/form/ul/li[1]/a").Click();
+            }
             wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").Equals("complete"));
         }
 
-        private void VLMBrowse_Click(object sender, EventArgs e)
-        {
-            openFileDialog1.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
-            openFileDialog1.Filter = "Excel file | *.xls; *.xlsx";
-            openFileDialog1.RestoreDirectory = true;
-            openFileDialog1.Title = "Select Village Data File";
-
-            if (openFileDialog1.ShowDialog() == DialogResult.OK)
-            {
-                VLoanModTB.Text = openFileDialog1.FileName;
-            }
-        }
     }
 }
